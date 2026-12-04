@@ -1815,6 +1815,112 @@ class TestMideaDevice:
         assert any("[cloud] no reply to" in m for m in messages)
 
     @pytest.mark.asyncio
+    async def test_refresh_status_power_save_quiet_on_all_failed(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A power-save all-failed probe logs quietly and does not raise (#307).
+
+        The silence is a reachable standby, so refresh_status returns instead of
+        raising NoSupportedProtocol -- connect() then reports success and keeps the
+        socket, so the device stays available until it wakes.
+        """
+        self.device._appliance_query = False
+        real_cmd = MagicMock()
+        with (
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_probe_query_reply",
+                new=AsyncMock(return_value=(1, False)),
+            ),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+        ):
+            await self.device.refresh_status(True)  # must not raise
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "please report bug" in m]
+        assert any("power-save/standby" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_power_save_probe_timeout_keeps_queries_armed(self) -> None:
+        """A power-save probe timeout must not blacklist the query (#307).
+
+        A blacklisted query is SKIP'd on every later refresh, so a woken oven would
+        never be re-probed. Keeping _unsupported_protocol empty lets the periodic
+        refresh keep probing until the device answers.
+        """
+        primary = [type("PrimaryA", (), {})(), type("PrimaryB", (), {})()]
+        self.device._writer = MagicMock()
+        self.device._appliance_query = False
+        with (
+            patch.object(self.device, "build_query", return_value=primary),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                # QUERY_PROBE_RETRIES silent waits per query (two each).
+                side_effect=[TimeoutError()] * 4,
+            ),
+        ):
+            await self.device.refresh_status(True)  # must not raise
+        # Power-save keeps the silent queries armed instead of blacklisting them.
+        assert self.device._unsupported_protocol == []
+
+    @pytest.mark.asyncio
+    async def test_connect_power_save_stays_available_when_all_probes_silent(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A power-save oven with every probe silent still comes up available (#307).
+
+        TCP + auth are up, so connect() reports success and keeps the socket open
+        (heartbeats hold the serve loop); the device is marked available with no data
+        and recovers on the first reply after it wakes, instead of churning through
+        close + reconnect.
+        """
+        reader, writer = self._stream_mocks()
+        real_cmd = MagicMock()
+        self.device._appliance_query = False
+        with (
+            patch("asyncio.open_connection", AsyncMock(return_value=(reader, writer))),
+            patch.object(self.device, "authenticate", new_callable=AsyncMock),
+            patch.object(self.device, "build_query", return_value=[real_cmd]),
+            patch.object(self.device, "build_send", return_value=None),
+            patch.object(
+                self.device,
+                "_power_save_silence_expected",
+                return_value=True,
+            ),
+            patch.object(
+                self.device,
+                "_await_query_reply",
+                # QUERY_PROBE_RETRIES silent waits for the one status query.
+                side_effect=[TimeoutError()] * 2,
+            ),
+            caplog.at_level(logging.DEBUG, logger="midealan.device"),
+        ):
+            assert await self.device.connect(check_protocol=True) is True
+        # Available with the socket kept open, nothing blacklisted, no bug warning.
+        assert self.device.available is True
+        assert self.device._writer is writer
+        writer.close.assert_not_called()
+        assert self.device._unsupported_protocol == []
+        messages = [r.message for r in caplog.records]
+        assert not [m for m in messages if "No supported query protocol" in m]
+        assert any("power-save/standby" in m for m in messages)
+
+    @pytest.mark.asyncio
     async def test_appliance_query_success_does_not_mask_failed_status_queries(
         self,
     ) -> None:
